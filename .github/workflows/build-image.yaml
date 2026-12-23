@@ -1,0 +1,161 @@
+name: Build & Push image
+
+# 手动触发：构建并推送镜像到 SWR（base_image/opensourceways namespace）。
+# 跑在 gy-006 buildkit runner：job pod 的 postStart 已通过 dispatcher 领到 buildkitd
+# worker 并建好 buildx remote builder（名字 buildkitd 且 --use）。
+#
+# 构建面：opensourceways org 在 gy-006 的 buildkit runner（scale set
+# linux-{amd64,aarch64}-cpu-4-buildkit-gy006，labels: linux-{amd64,aarch64}-cpu-4 + gy006）。
+# 当前只构建 amd64；aarch64 待 Dockerfile 按 TARGETARCH 参数化后再扩。
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: '镜像 tag（默认 <branch>-<shortsha>）'
+        type: string
+        required: false
+
+env:
+  REGISTRY: swr.cn-southwest-2.myhuaweicloud.com
+  IMAGE_NAME: swr.cn-southwest-2.myhuaweicloud.com/base_image/opensourceways/jenkins-exporter
+
+# container 作业的默认 shell 是 sh，脚本里的 `set -o pipefail` 会直接报
+# "Illegal option -o pipefail"；显式用 bash。
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: build-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on:
+      - linux-amd64-cpu-4
+      - gy006
+    # 必须显式写 container：ARC 只在 workflow 声明了 container 时才创建 job pod
+    # 并套用 PodTemplate（Vault 注入的 mTLS 证书、buildkit-acquire/buildx、squid CA 全在
+    # 模板里）。不写的话步骤直接跑在 runner 容器里，模板里的东西一个都没有。
+    container:
+      image: swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/cann:9.0.0-a3-ubuntu22.04-py3.12
+    # worker 平时被 KEDA 缩到 0，首次构建要算冷启动；给足余量。
+    timeout-minutes: 60
+    steps:
+      - name: Ensure git and curl
+        # 兜底：换更瘦的 root 镜像时这里会自动补装（走集群 squid，实测约 7s）。
+        run: |
+          set -euo pipefail
+          if command -v git >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
+            echo "git/curl 已存在"
+            exit 0
+          fi
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git curl ca-certificates
+          git --version
+          curl --version | head -1
+
+      - name: Point git at the in-cluster git-cdn (with token)
+        # 私有仓必需：job pod 模板把 https://github.com/ 重写到集群内 git-cdn，但私有仓
+        # 匿名回源会 401，这里给 git-cdn 这个 host 配同一份 token。
+        run: |
+          set -euo pipefail
+          cdn="http://git-cdn-service.git-cdn.svc.cluster.local:8000"
+          b64=$(printf 'x-access-token:%s' "${{ github.token }}" | base64 | tr -d '\n')
+          git config --global "url.${cdn}/.insteadOf" "https://github.com/"
+          git config --global "http.${cdn}/.extraheader" "AUTHORIZATION: basic ${b64}"
+          echo "git origin resolves to: $(git ls-remote --get-url "https://github.com/${{ github.repository }}")"
+
+      - uses: actions/checkout@v5
+
+      - name: Login to SWR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.SWR_USERNAME }}
+          password: ${{ secrets.SWR_PASSWORD }}
+
+      - name: Resolve image tag
+        id: r
+        run: |
+          it="${{ inputs.image_tag }}"
+          if [ -z "$it" ]; then
+            short=$(printf '%s' "$GITHUB_SHA" | cut -c1-6)
+            branch=$(printf '%s' "${GITHUB_REF_NAME}" | sed -E 's#[^A-Za-z0-9_.-]#-#g')
+            it="${branch}-${short}"
+          fi
+          it="${it:0:120}"
+          echo "image_tag=${it}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${it}"
+
+      - name: Ensure buildx remote builder
+        # pod 模板的 postStart 也会建 remote builder，但它把所有失败都丢进 /dev/null：
+        # 一旦 acquire/握手没成，builder 就悄悄不存在，build-push-action 会退回本地
+        # dockerd（pod 里没有）报 unix:///var/run/docker.sock。这里自己建一遍，带重试。
+        run: |
+          set -euo pipefail
+          if docker buildx inspect buildkitd >/dev/null 2>&1; then
+            docker buildx use buildkitd
+            docker buildx inspect --bootstrap buildkitd
+            exit 0
+          fi
+
+          arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+          if ! command -v buildkit-acquire >/dev/null 2>&1; then
+            echo "::error::buildkit-acquire 不在 PATH 上（当前 PATH=$PATH）"
+            exit 1
+          fi
+
+          endpoint=""
+          for i in $(seq 1 20); do
+            err=$(buildkit-acquire --arch "$arch" \
+                    --dispatcher http://buildkitd-dispatcher.buildkitd:8080 \
+                    --lease-file /tmp/buildkit-lease-id 2>&1 >/tmp/acquire.out || true)
+            endpoint=$(cat /tmp/acquire.out 2>/dev/null || true)
+            if [ -n "$endpoint" ]; then echo "endpoint=$endpoint"; break; fi
+            echo "acquire 第 $i 次没拿到 worker：${err:-（无输出）}；6s 后重试"
+            sleep 6
+          done
+          [ -n "$endpoint" ] || { echo "::error::buildkit-acquire 拿不到 worker"; exit 1; }
+
+          for i in $(seq 1 10); do
+            docker buildx rm buildkitd >/dev/null 2>&1 || true
+            if docker buildx create --name buildkitd --driver remote \
+                 --driver-opt cacert=/home/user/.docker/ca.pem \
+                 --driver-opt cert=/home/user/.docker/cert.pem \
+                 --driver-opt key=/home/user/.docker/key.pem \
+                 "$endpoint" --use \
+               && docker buildx inspect --bootstrap buildkitd; then
+              echo "remote builder ready"
+              exit 0
+            fi
+            echo "builder 第 $i 次创建/握手失败，10s 后重试"
+            sleep 10
+          done
+          echo "::error::buildx remote builder 建不起来"
+          exit 1
+
+      - name: Build and push (linux/amd64)
+        id: build
+        env:
+          # RUN 失败时要看完整输出，默认进度模式会截断
+          BUILDKIT_PROGRESS: plain
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:${{ steps.r.outputs.image_tag }}
+          # 基础镜像走 SWR（gy-006 到 docker.io/go.dev 不通）；本地可用 --build-arg 覆盖
+          build-args: |
+            GOLANG_IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/opensourceways/golang:1.25
+            DISTROLESS_IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/opensourceways/distroless/static-debian12:nonroot
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=jenkins-exporter-amd64
+          cache-to: type=gha,mode=max,scope=jenkins-exporter-amd64
+
+      - name: Verify
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect "${{ env.IMAGE_NAME }}:${{ steps.r.outputs.image_tag }}"
