@@ -1,6 +1,6 @@
 name: Build & Push image
 
-# 手动触发：构建并推送镜像到 SWR（modelfoundry namespace）。
+# 手动触发：构建并推送镜像到 SWR（base_image/opensourceways namespace）。
 # 跑在 gy-006 buildkit runner：job pod 的 postStart 已通过 dispatcher 领到 buildkitd
 # worker 并建好 buildx remote builder（名字 buildkitd 且 --use）。
 #
@@ -17,7 +17,7 @@ on:
 
 env:
   REGISTRY: swr.cn-southwest-2.myhuaweicloud.com
-  IMAGE_NAME: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/jenkins-exporter
+  IMAGE_NAME: swr.cn-southwest-2.myhuaweicloud.com/base_image/opensourceways/jenkins-exporter
 
 # container 作业的默认 shell 是 sh，脚本里的 `set -o pipefail` 会直接报
 # "Illegal option -o pipefail"；显式用 bash。
@@ -148,8 +148,8 @@ jobs:
           tags: ${{ env.IMAGE_NAME }}:${{ steps.r.outputs.image_tag }}
           # 基础镜像走 SWR（gy-006 到 docker.io/go.dev 不通）；本地可用 --build-arg 覆盖
           build-args: |
-            GOLANG_IMAGE=swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/golang:1.25
-            DISTROLESS_IMAGE=swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/distroless/static-debian12:nonroot
+            GOLANG_IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/opensourceways/golang:1.25
+            DISTROLESS_IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/opensourceways/distroless/static-debian12:nonroot
           provenance: false
           sbom: false
           cache-from: type=gha,scope=jenkins-exporter-amd64
